@@ -145,6 +145,41 @@ def entry_bar(elapsed, open_count):
     return 1.0, MIN_BUYERS, MAX_SELL_SHARE
 
 
+def flow_quality(rec, max_sell_share):
+    """Score how one-sided a coin's lifetime flow has been.
+
+    Returns a float in [0, 1], or None when there is no buying to judge.
+    The score blends three views of the same tape so that no single
+    wallet can fake a pass on its own:
+
+    * sell share -- sell lamports as a fraction of buy lamports; the
+      entry bar already caps this, and the score falls linearly as the
+      share approaches that cap;
+    * buyer breadth -- distinct buying wallets, saturating at twice
+      the minimum the entry bar asks for, so a crowd counts for more
+      than a handful of wallets cycling the same money;
+    * net retention -- net lamports kept in the curve relative to
+      gross buying, which punishes churn that inflates both sides.
+
+    A coin that is all crowd and no exits scores near one; a coin
+    whose flow is one wallet round-tripping scores near zero even if
+    its raw net buying looks large.  The caller only uses the score
+    as a veto at the very bottom of the range, so the tuned entry
+    thresholds above keep deciding the marginal cases.
+    """
+    buy = rec["buy_lam"]
+    sell = rec["sell_lam"]
+    if buy <= 0:
+        return None
+    share = sell / buy
+    if share > max_sell_share:
+        return None
+    share_term = 1.0 - (share / max_sell_share if max_sell_share else 0.0)
+    breadth_term = min(1.0, len(rec["buyers"]) / (2.0 * MIN_BUYERS))
+    retention_term = max(0.0, (buy - sell) / buy)
+    return 0.5 * share_term + 0.3 * breadth_term + 0.2 * retention_term
+
+
 def qualifies(state, mint, slot, scale, min_buyers, max_sell_share):
     rec = coins[mint]
     curve = state.curves.get(mint)
@@ -158,7 +193,8 @@ def qualifies(state, mint, slot, scale, min_buyers, max_sell_share):
         return None
     if rec["buy_lam"] - rec["sell_lam"] < MIN_NET_BUY * scale:
         return None
-    if rec["buy_lam"] <= 0 or rec["sell_lam"] > max_sell_share * rec["buy_lam"]:
+    quality = flow_quality(rec, max_sell_share)
+    if quality is None or quality < 0.05:
         return None
     p = price_of(curve)
     if p is None or not rec["first_price"]:
